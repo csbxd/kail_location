@@ -321,16 +321,6 @@ class RouteSimulationViewModel(application: Application) : AndroidViewModel(appl
         if (_isStarting.value || _isSimulating.value) return
         viewModelScope.launch {
             val app = getApplication<Application>()
-            if (!UsageManager.canStartSimulation(app)) {
-                KailLog.persist(app, SimulationDiagnostics.TAG,
-                    "路线模拟启动被拦截：未登录或免费次数用尽（canStartSimulation=false）", 'w')
-                return@launch
-            }
-            if (!UsageManager.consumeSimulation(app)) {
-                KailLog.persist(app, SimulationDiagnostics.TAG,
-                    "路线模拟启动被拦截：扣减模拟次数失败（consumeSimulation=false）", 'w')
-                return@launch
-            }
             val points = getSelectedRoutePoints()
             if (points == null || points.size < 4) {
                 KailLog.persist(app, SimulationDiagnostics.TAG,

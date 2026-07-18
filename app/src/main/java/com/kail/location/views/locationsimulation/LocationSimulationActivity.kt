@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -34,6 +35,17 @@ import androidx.compose.runtime.LaunchedEffect
 class LocationSimulationActivity : BaseActivity() {
 
     private val viewModel: LocationSimulationViewModel by viewModels()
+    private val locationPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        viewModel.selectPickedLocation(
+            name = data.getStringExtra(LocationPickerActivity.RESULT_NAME) ?: "Unknown",
+            latitude = data.getDoubleExtra(LocationPickerActivity.RESULT_LAT, 0.0),
+            longitude = data.getDoubleExtra(LocationPickerActivity.RESULT_LNG, 0.0)
+        )
+    }
 
     companion object {
         private const val LOCATION_PERMISSION_REQUEST = 2001
@@ -142,9 +154,6 @@ class LocationSimulationActivity : BaseActivity() {
                             R.id.nav_settings -> {
                                 startActivity(Intent(this, SettingsActivity::class.java))
                             }
-                            R.id.nav_sponsor -> {
-                                startActivity(Intent(this, com.kail.location.views.sponsor.SponsorActivity::class.java))
-                            }
                             R.id.nav_contact -> {
                                 try {
                                     val intent = Intent(Intent.ACTION_SENDTO).apply {
@@ -174,7 +183,7 @@ class LocationSimulationActivity : BaseActivity() {
                         }
                     },
                     onAddLocation = {
-                        startActivity(Intent(this, LocationPickerActivity::class.java).apply {
+                        locationPickerLauncher.launch(Intent(this, LocationPickerActivity::class.java).apply {
                             putExtra(LocationPickerActivity.EXTRA_PICK_MODE, true)
                         })
                     },

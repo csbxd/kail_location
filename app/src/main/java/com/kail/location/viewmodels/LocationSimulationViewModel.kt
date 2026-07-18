@@ -175,16 +175,6 @@ class LocationSimulationViewModel(application: Application) : AndroidViewModel(a
         val next = !_isSimulating.value
         if (next) {
             viewModelScope.launch {
-                if (!UsageManager.canStartSimulation(app)) {
-                    KailLog.persist(app, SimulationDiagnostics.TAG,
-                        "位置模拟启动被拦截：未登录或免费次数用尽（canStartSimulation=false）", 'w')
-                    return@launch
-                }
-                if (!UsageManager.consumeSimulation(app)) {
-                    KailLog.persist(app, SimulationDiagnostics.TAG,
-                        "位置模拟启动被拦截：扣减模拟次数失败（consumeSimulation=false）", 'w')
-                    return@launch
-                }
                 val info = locationInfo.value
                 
                 // 关键修复：启动前强制同步一次最新的运行模式
@@ -492,6 +482,16 @@ class LocationSimulationViewModel(application: Application) : AndroidViewModel(a
             address = record.name,
             latitude = record.latitudeBd09.toDoubleOrNull() ?: 0.0,
             longitude = record.longitudeBd09.toDoubleOrNull() ?: 0.0
+        )
+    }
+
+    fun selectPickedLocation(name: String, latitude: Double, longitude: Double) {
+        _selectedRecordId.value = null
+        _locationInfo.value = LocationInfo(
+            name = name,
+            address = name,
+            latitude = latitude,
+            longitude = longitude
         )
     }
 
