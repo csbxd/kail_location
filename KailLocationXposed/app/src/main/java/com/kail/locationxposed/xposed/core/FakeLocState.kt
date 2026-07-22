@@ -2,6 +2,7 @@ package com.kail.locationxposed.xposed.core
 
 import android.location.Location
 import android.location.LocationManager
+import com.kail.locationxposed.xposed.utils.FakeLoc
 import com.kail.locationxposed.xposed.utils.KailLog
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
@@ -185,7 +186,9 @@ internal object FakeLocState {
     fun getLongitude(): Double = locationRef.get()?.longitude ?: 0.0
 
     fun updateLocation(lat: Double, lon: Double) {
-        KailLog.i(null, "DEBUG", "=== updateLocation called: lat=$lat lon=$lon")
+        if (FakeLoc.enableDebugLog) {
+            KailLog.v(null, TAG, "updateLocation: $lat,$lon", isHighFrequency = true)
+        }
         val loc = Location(LocationManager.GPS_PROVIDER)
         loc.latitude = lat
         loc.longitude = lon
@@ -194,19 +197,18 @@ internal object FakeLocState {
         loc.speed = speedRef.get()
         loc.bearing = bearingRef.get()
         locationRef.set(loc)
-        KailLog.i(null, "DEBUG", "=== locationRef updated to: ${loc.latitude}, ${loc.longitude}")
     }
 
     fun injectInto(origin: Location?): Location? {
         val enabled = isEnabled()
         val current = locationRef.get()
-        KailLog.i(null, "DEBUG", "=== injectInto: enabled=$enabled, current=$current, origin=$origin")
+        if (FakeLoc.enableDebugLog) {
+            KailLog.v(null, TAG, "injectInto: enabled=$enabled", isHighFrequency = true)
+        }
         if (!enabled) {
-            KailLog.i(null, "DEBUG", "=== injectInto skipped: enabled=false")
             return origin
         }
         if (current == null) {
-            KailLog.i(null, "DEBUG", "=== injectInto skipped: current is null")
             return origin
         }
         val out = Location(origin ?: current)
@@ -216,7 +218,6 @@ internal object FakeLocState {
         out.time = System.currentTimeMillis()
         out.speed = speedRef.get()
         out.bearing = bearingRef.get()
-        KailLog.i(null, "DEBUG", "=== injectInto result: ${out.latitude}, ${out.longitude}")
         return out
     }
 

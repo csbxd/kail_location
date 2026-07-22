@@ -27,6 +27,7 @@ import android.os.HandlerThread
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
@@ -218,7 +219,7 @@ private fun pushMockGnssToListener(listener: Any) {
 }
 
 private val activeGnssListeners = Collections.synchronizedSet(HashSet<Any>())
-private var gnssPushStarted = false
+@Volatile private var gnssPushStarted = false
 
 private fun trimGnssListenersIfNeeded() {
     if (activeGnssListeners.size <= MAX_TRACKED_GNSS_LISTENERS) return
@@ -234,8 +235,8 @@ private val gnssPushHandler: Handler by lazy {
 
 private val gnssPushRunnable = object : Runnable {
     override fun run() {
-        if (!FakeLoc.enable || !FakeLoc.enableMockGnss) {
-            gnssPushHandler.postDelayed(this, 1000)
+        if (!gnssPushStarted || !FakeLoc.enable || !FakeLoc.enableMockGnss || activeGnssListeners.isEmpty()) {
+            gnssPushStarted = false
             return
         }
 
@@ -252,27 +253,39 @@ private val gnssPushRunnable = object : Runnable {
             }
         }
 
-        gnssPushHandler.postDelayed(this, 1000)
+        if (gnssPushStarted && FakeLoc.enable && FakeLoc.enableMockGnss && activeGnssListeners.isNotEmpty()) {
+            gnssPushHandler.postDelayed(this, 1000)
+        } else {
+            gnssPushStarted = false
+        }
     }
 }
 
 internal object LocationServiceHook: BaseLocationHook() {
     val locationListeners = LinkedBlockingQueue<Pair<String, IInterface>>()
-    private var pullbackPushStarted = false
+    private val hookedLocationListenerClasses = ConcurrentHashMap.newKeySet<Class<*>>()
+    private val listenerDeathRecipients = ConcurrentHashMap<IBinder, IBinder.DeathRecipient>()
+    @Volatile private var pullbackPushStarted = false
     private val pullbackPushHandler: Handler by lazy {
         val thread = HandlerThread("KailPullbackPusher").apply { start() }
         Handler(thread.looper)
     }
     private val pullbackPushRunnable = object : Runnable {
         override fun run() {
-            if (FakeLoc.enable && FakeLoc.loopBroadcastLocation && locationListeners.isNotEmpty()) {
-                kotlin.runCatching {
-                    callOnLocationChanged()
-                }.onFailure {
-                    KailLog.e(null, "Kail_Xposed", "Pullback broadcast failed: ${it.message}")
-                }
+            if (!pullbackPushStarted || !FakeLoc.enable || !FakeLoc.loopBroadcastLocation || locationListeners.isEmpty()) {
+                pullbackPushStarted = false
+                return
             }
-            pullbackPushHandler.postDelayed(this, FakeLoc.reportIntervalMs.toLong().coerceAtLeast(50L))
+            kotlin.runCatching {
+                callOnLocationChanged()
+            }.onFailure {
+                KailLog.e(null, "Kail_Xposed", "Pullback broadcast failed: ${it.message}", isHighFrequency = true)
+            }
+            if (pullbackPushStarted && FakeLoc.enable && FakeLoc.loopBroadcastLocation && locationListeners.isNotEmpty()) {
+                pullbackPushHandler.postDelayed(this, FakeLoc.reportIntervalMs.toLong().coerceAtLeast(200L))
+            } else {
+                pullbackPushStarted = false
+            }
         }
     }
 
@@ -318,12 +331,16 @@ internal object LocationServiceHook: BaseLocationHook() {
 
                 // It can't be null, because I'm judging in the previous step
                 val location = result as? Location ?: Location("gps")
-                val caller = BinderUtils.getUidPackageNames()?.joinToString() ?: "unknown"
-                KailLog.i(null, "DEBUG", "=== getLastLocation before: ${location.latitude},${location.longitude} caller=$caller")
+                if (FakeLoc.enableDebugLog) {
+                    KailLog.v(
+                        null,
+                        "Kail_Xposed",
+                        "getLastLocation before=${location.latitude},${location.longitude}",
+                        isHighFrequency = true
+                    )
+                }
 
                 result = injectLocation(location)
-
-                KailLog.i(null, "DEBUG", "=== getLastLocation after: ${(result as? Location)?.latitude},${(result as? Location)?.longitude}")
         }).isEmpty()) {
             KailLog.e(null, "Kail_Xposed", "hook getLastLocation failed")
         }
@@ -581,13 +598,7 @@ internal object LocationServiceHook: BaseLocationHook() {
                     // 保存 listener 用于主动推送
                     trimGnssListenersIfNeeded()
                     activeGnssListeners.add(callback)
-                    if (!gnssPushStarted) {
-                        gnssPushStarted = true
-                        gnssPushHandler.post(gnssPushRunnable)
-                        if (FakeLoc.enableDebugLog) {
-                            KailLog.d(null, "Kail_Xposed", "Started active GNSS push")
-                        }
-                    }
+                    refreshPeriodicPushers()
 
                     if (cIGnssStatusListener.onceHookAllMethod("onSvStatusChanged", beforeHook {
                         if (!FakeLoc.enableMockGnss) return@beforeHook
@@ -636,8 +647,9 @@ internal object LocationServiceHook: BaseLocationHook() {
         }
 
         cILocationManager.hookAllMethods("unregisterGnssStatusCallback", beforeHook {
-            if (FakeLoc.enableMockGnss && args.isNotEmpty() && args[0] != null) {
+            if (args.isNotEmpty() && args[0] != null) {
                 activeGnssListeners.remove(args[0])
+                refreshPeriodicPushers()
                 if (FakeLoc.enableDebugLog) {
                     KailLog.d(null, "Kail_Xposed", "unregisterGnssStatusCallback: removed listener")
                 }
@@ -661,7 +673,6 @@ internal object LocationServiceHook: BaseLocationHook() {
                 }
 
                 addLocationListenerInner("GnssBatch", listener)
-                hookILocationListener(listener)
             }
         })
         cILocationManager.hookAllMethods("stopGnssBatch", beforeHook {
@@ -691,7 +702,6 @@ internal object LocationServiceHook: BaseLocationHook() {
                     result = null
                 }
 
-                hookILocationListener(listener)
             }
         })
 
@@ -877,45 +887,55 @@ internal object LocationServiceHook: BaseLocationHook() {
 
     private fun hookILocationListener(listener: Any) {
         val classListener = listener.javaClass
-        if (FakeLoc.enableDebugLog)
-            KailLog.d(null, "Kail_Xposed", "will hook ILocationListener: ${classListener.name}")
+        // Listener proxy classes are reused. Hooking the same method for every
+        // registration permanently accumulates callbacks and multiplies each event.
+        if (!hookedLocationListenerClasses.add(classListener)) return
 
-        KailLog.e(null, "Kail_Xposed", "=== hookILocationListener ENTER: ${classListener.name} ===")
-        
-        if(XposedBridge.hookAllMethods(classListener, "onLocationChanged", object: XC_MethodHook() {
+        val unhooks = kotlin.runCatching {
+            XposedBridge.hookAllMethods(classListener, "onLocationChanged", object: XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    KailLog.e(null, "Kail_Xposed", "=== onLocationChanged TRIGGERED: enable=${FakeLoc.enable} ===")
-                    if (param.args.isEmpty()) return
-                    if (!FakeLoc.enable) return
+                    if (!FakeLoc.enable || param.args.isEmpty()) return
 
-                    when (param.args[0]) {
-                        is Location -> {
-                            val location = param.args[0] as? Location ?: run {
-                                param.result = null
-                                return
-                            }
-                            KailLog.e(null, "Kail_Xposed", "=== onLocationChanged before: ${location.latitude},${location.longitude}")
-                            param.args[0] = injectLocation(location)
-                            val after = param.args[0] as Location
-                            KailLog.e(null, "Kail_Xposed", "=== onLocationChanged after: ${after.latitude},${after.longitude}")
+                    when (val value = param.args[0]) {
+                        is Location -> param.args[0] = injectLocation(value)
+                        is List<*> -> param.args[0] = value.map { location ->
+                            (location as? Location)?.let { injectLocation(it) } ?: location
                         }
-
-                        is List<*> -> {
-                            val locations = param.args[0] as List<*>
-                            param.args[0] = locations.map { injectLocation(it as Location) }
-                        }
-                        else -> KailLog.e(null, "Kail_Xposed", "onLocationChanged args is not `Location`")
+                        else -> KailLog.e(
+                            null,
+                            "Kail_Xposed",
+                            "onLocationChanged received unsupported value: ${value?.javaClass?.name}",
+                            isHighFrequency = true
+                        )
                     }
 
                     if (FakeLoc.enableDebugLog) {
-                        KailLog.d(null, "Kail_Xposed", "${param.method}: injected! ${param.args[0]}")
+                        KailLog.v(
+                            null,
+                            "Kail_Xposed",
+                            "onLocationChanged injected by ${param.method.name}",
+                            isHighFrequency = true
+                        )
                     }
                 }
-            }).isEmpty()) {
+            })
+        }.onFailure { error ->
+            // A failed installation must not poison the class-level deduplication set.
+            hookedLocationListenerClasses.remove(classListener)
+            KailLog.e(
+                null,
+                "Kail_Xposed",
+                "hook onLocationChanged failed for ${classListener.name}",
+                error,
+                isHighFrequency = true
+            )
+        }.getOrNull() ?: return
+
+        if (unhooks.isEmpty()) {
+            hookedLocationListenerClasses.remove(classListener)
             KailLog.e(null, "Kail_Xposed", "=== hook onLocationChanged FAILED ===")
-            return // If the hook fails, the listener is not added
-        } else {
-            KailLog.e(null, "Kail_Xposed", "=== hook onLocationChanged SUCCESS ===")
+        } else if (FakeLoc.enableDebugLog) {
+            KailLog.d(null, "Kail_Xposed", "Hooked onLocationChanged once: ${classListener.name}")
         }
     }
 
@@ -951,16 +971,22 @@ internal object LocationServiceHook: BaseLocationHook() {
     private fun addLocationListenerInner(provider: String, listener: IInterface) {
         val binder = listener.asBinder()
         val mDeathRecipient = object: IBinder.DeathRecipient {
-            override fun binderDied() {}
+            override fun binderDied() {
+                handleLocationListenerDeath(binder)
+            }
+
             override fun binderDied(who: IBinder) {
-                who.unlinkToDeath(this, 0)
-                removeLocationListenerByBinder(who)
+                handleLocationListenerDeath(who)
             }
         }
-        kotlin.runCatching { binder.linkToDeath(mDeathRecipient, 0) }
+
         trimLocationListenersIfNeeded()
-        if (locationListeners.none { it.second.asBinder() == binder }) {
-            locationListeners.add(provider to listener)
+        if (listenerDeathRecipients.putIfAbsent(binder, mDeathRecipient) == null) {
+            if (kotlin.runCatching { binder.linkToDeath(mDeathRecipient, 0) }.isSuccess) {
+                locationListeners.add(provider to listener)
+            } else {
+                listenerDeathRecipients.remove(binder, mDeathRecipient)
+            }
         }
         hookILocationListener(listener)
         ensurePullbackPushStarted()
@@ -970,14 +996,38 @@ internal object LocationServiceHook: BaseLocationHook() {
     }
 
     private fun ensurePullbackPushStarted() {
+        if (!FakeLoc.enable || !FakeLoc.loopBroadcastLocation || locationListeners.isEmpty()) return
         if (pullbackPushStarted) return
         pullbackPushStarted = true
+        pullbackPushHandler.removeCallbacks(pullbackPushRunnable)
         pullbackPushHandler.post(pullbackPushRunnable)
+    }
+
+    fun refreshPeriodicPushers() {
+        val shouldPushGnss = FakeLoc.enable && FakeLoc.enableMockGnss && activeGnssListeners.isNotEmpty()
+        if (shouldPushGnss) {
+            if (!gnssPushStarted) {
+                gnssPushStarted = true
+                gnssPushHandler.removeCallbacks(gnssPushRunnable)
+                gnssPushHandler.post(gnssPushRunnable)
+            }
+        } else if (gnssPushStarted) {
+            gnssPushStarted = false
+            gnssPushHandler.removeCallbacks(gnssPushRunnable)
+        }
+
+        if (FakeLoc.enable && FakeLoc.loopBroadcastLocation && locationListeners.isNotEmpty()) {
+            ensurePullbackPushStarted()
+        } else if (pullbackPushStarted) {
+            pullbackPushStarted = false
+            pullbackPushHandler.removeCallbacks(pullbackPushRunnable)
+        }
     }
 
     private fun trimLocationListenersIfNeeded() {
         while (locationListeners.size >= MAX_TRACKED_LOCATION_LISTENERS) {
-            locationListeners.poll() ?: break
+            val removed = locationListeners.poll() ?: break
+            unlinkLocationListenerDeathRecipient(removed.second.asBinder())
         }
     }
 
@@ -987,12 +1037,29 @@ internal object LocationServiceHook: BaseLocationHook() {
 
     private fun removeLocationListenerByBinder(binder: IBinder) {
         locationListeners.removeIf { it.second.asBinder() == binder }
+        unlinkLocationListenerDeathRecipient(binder)
+        refreshPeriodicPushers()
+    }
+
+    private fun handleLocationListenerDeath(binder: IBinder) {
+        listenerDeathRecipients.remove(binder)
+        locationListeners.removeIf { it.second.asBinder() == binder }
+        refreshPeriodicPushers()
+    }
+
+    private fun unlinkLocationListenerDeathRecipient(binder: IBinder) {
+        val recipient = listenerDeathRecipients.remove(binder) ?: return
+        kotlin.runCatching { binder.unlinkToDeath(recipient, 0) }
     }
 
     fun callOnLocationChanged() {
-        KailLog.e(null, "Kail_Xposed", "=== callOnLocationChanged ENTER: size=${locationListeners.size} ===")
         if (FakeLoc.enableDebugLog) {
-            KailLog.d(null, "Kail_Xposed", "==> callOnLocationChanged: ${locationListeners.size}")
+            KailLog.v(
+                null,
+                "Kail_Xposed",
+                "callOnLocationChanged: listeners=${locationListeners.size}",
+                isHighFrequency = true
+            )
         }
         locationListeners.forEach { listenerWithProvider ->
             val listener = listenerWithProvider.second
@@ -1004,9 +1071,7 @@ internal object LocationServiceHook: BaseLocationHook() {
                     Location(listenerWithProvider.first)
                 }
             }
-            KailLog.i(null, "DEBUG", "=== callOnLocationChanged before inject: ${location.latitude},${location.longitude}")
             location = injectLocation(location)
-            KailLog.i(null, "DEBUG", "=== callOnLocationChanged after inject: ${location.latitude},${location.longitude}")
             var called = false
             var error: Throwable? = null
             kotlin.runCatching {
@@ -1016,6 +1081,7 @@ internal object LocationServiceHook: BaseLocationHook() {
                 called = true
             }.onFailure {
                 if (it is InvocationTargetException && it.targetException is DeadObjectException) {
+                    removeLocationListenerByBinder(listener.asBinder())
                     return@forEach
                 }
                 error = it
@@ -1027,19 +1093,25 @@ internal object LocationServiceHook: BaseLocationHook() {
                 called = true
             }.onFailure {
                 if (it is InvocationTargetException && it.targetException is DeadObjectException) {
+                    removeLocationListenerByBinder(listener.asBinder())
                     return@forEach
                 }
                 error = it
             }
 
             if (!called) {
-                KailLog.e(null, "Kail_Xposed", "callOnLocationChanged failed: " + error?.stackTraceToString())
-                KailLog.e(null, "Kail_Xposed", "The listener all methods: " + listener.javaClass.declaredMethods.joinToString { it.name })
+                KailLog.e(
+                    null,
+                    "Kail_Xposed",
+                    "callOnLocationChanged failed for ${listener.javaClass.name}: " +
+                        "${error?.javaClass?.simpleName}: ${error?.message}",
+                    isHighFrequency = true
+                )
             }
         }
 
         if (FakeLoc.enableDebugLog) {
-            KailLog.d(null, "Kail_Xposed", "==> callOnLocationChanged: end")
+            KailLog.v(null, "Kail_Xposed", "callOnLocationChanged finished", isHighFrequency = true)
         }
     }
 

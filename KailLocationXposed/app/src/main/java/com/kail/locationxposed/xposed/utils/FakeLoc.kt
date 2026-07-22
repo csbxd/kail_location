@@ -19,7 +19,7 @@ object FakeLoc {
     /**
      * 是否允许打印日志
      */
-    var enableLog = true
+    var enableLog = false
 
     /**
      * 是否允许打印调试日志

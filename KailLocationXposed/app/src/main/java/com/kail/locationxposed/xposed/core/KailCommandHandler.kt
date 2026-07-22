@@ -38,6 +38,7 @@ internal object KailCommandHandler {
             }
             "start" -> {
                 FakeLocState.setEnabled(true)
+                LocationServiceHook.refreshPeriodicPushers()
                 out.putBoolean("started", true)
                 out.getDouble("altitude", Double.NaN).let { if (!it.isNaN()) FakeLocState.setAltitude(it) }
                 KailLog.d(null, "XPOSED", "KAIL接收：启动仿真 altitude=${out.getDouble("altitude", Double.NaN)}")
@@ -60,6 +61,7 @@ internal object KailCommandHandler {
                 FakeLoc.disableRequestGeofence = false
                 FakeLoc.disableGetFromLocation = false
                 FakeLoc.needDowngradeToCdma = false
+                LocationServiceHook.refreshPeriodicPushers()
                 out.putBoolean("stopped", true)
                 KailLog.d(null, "XPOSED", "KAIL接收：停止仿真（已复位所有开关）")
                 return true
@@ -70,35 +72,47 @@ internal object KailCommandHandler {
                     out.putDouble("lat", loc.latitude)
                     out.putDouble("lon", loc.longitude)
                     out.putBoolean("ok", true)
-                    KailLog.d(null, "XPOSED", "KAIL接收：获取位置 lat=${loc.latitude} lon=${loc.longitude}", isHighFrequency = true)
+                    if (FakeLoc.enableDebugLog) {
+                        KailLog.v(null, "XPOSED", "KAIL接收：获取位置 lat=${loc.latitude} lon=${loc.longitude}", isHighFrequency = true)
+                    }
                     return true
                 }
-                KailLog.d(null, "XPOSED", "KAIL接收：获取位置失败", isHighFrequency = true)
+                if (FakeLoc.enableDebugLog) {
+                    KailLog.v(null, "XPOSED", "KAIL接收：获取位置失败", isHighFrequency = true)
+                }
                 return false
             }
             "get_listener_size" -> {
                 out.putInt("size", LocationServiceHook.locationListeners.size)
-                KailLog.d(null, "XPOSED", "KAIL接收：监听器数量 size=${LocationServiceHook.locationListeners.size}", isHighFrequency = true)
+                if (FakeLoc.enableDebugLog) {
+                    KailLog.v(null, "XPOSED", "KAIL接收：监听器数量 size=${LocationServiceHook.locationListeners.size}", isHighFrequency = true)
+                }
                 return true
             }
             "broadcast_location" -> {
                 LocationServiceHook.callOnLocationChanged()
                 out.putBoolean("ok", true)
-                KailLog.d(null, "XPOSED", "KAIL接收：广播当前位置", isHighFrequency = true)
+                if (FakeLoc.enableDebugLog) {
+                    KailLog.v(null, "XPOSED", "KAIL接收：广播当前位置", isHighFrequency = true)
+                }
                 return true
             }
             "set_speed" -> {
                 val speed = out.getFloat("speed", 0f)
                 FakeLocState.setSpeed(speed)
                 out.putBoolean("ok", true)
-                KailLog.d(null, "XPOSED", "KAIL接收：设置速度 speed=$speed", isHighFrequency = true)
+                if (FakeLoc.enableDebugLog) {
+                    KailLog.v(null, "XPOSED", "KAIL接收：设置速度 speed=$speed", isHighFrequency = true)
+                }
                 return true
             }
             "set_bearing" -> {
                 val bearing = out.getDouble("bearing", 0.0).toFloat()
                 FakeLocState.setBearing(bearing)
                 out.putBoolean("ok", true)
-                KailLog.d(null, "XPOSED", "KAIL接收：设置航向 bearing=$bearing", isHighFrequency = true)
+                if (FakeLoc.enableDebugLog) {
+                    KailLog.v(null, "XPOSED", "KAIL接收：设置航向 bearing=$bearing", isHighFrequency = true)
+                }
                 return true
             }
             "set_altitude" -> {
@@ -106,7 +120,9 @@ internal object KailCommandHandler {
                 if (altitude.isNaN()) return false
                 FakeLocState.setAltitude(altitude)
                 out.putBoolean("ok", true)
-                KailLog.d(null, "XPOSED", "KAIL接收：设置海拔 altitude=$altitude", isHighFrequency = true)
+                if (FakeLoc.enableDebugLog) {
+                    KailLog.v(null, "XPOSED", "KAIL接收：设置海拔 altitude=$altitude", isHighFrequency = true)
+                }
                 return true
             }
             "update_location" -> {
@@ -116,7 +132,9 @@ internal object KailCommandHandler {
                 FakeLocState.updateLocation(lat, lon)
                 LocationServiceHook.callOnLocationChanged()
                 out.putBoolean("ok", true)
-                KailLog.d(null, "XPOSED", "KAIL接收：更新位置并广播 lat=$lat lon=$lon", isHighFrequency = true)
+                if (FakeLoc.enableDebugLog) {
+                    KailLog.v(null, "XPOSED", "KAIL接收：更新位置并广播 lat=$lat lon=$lon", isHighFrequency = true)
+                }
                 return true
             }
             "load_library" -> {
@@ -262,6 +280,7 @@ internal object KailCommandHandler {
                         FakeLoc.enableDebugLog = it
                         KailLog.detailedLogEnabled = it
                     }
+                    LocationServiceHook.refreshPeriodicPushers()
                     out.putBoolean("ok", true)
                     KailLog.d(null, "XPOSED", "KAIL接收：批量配置更新")
                 } catch (e: Throwable) {

@@ -1,6 +1,7 @@
 package com.kail.locationxposed.xposed.utils
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.preference.PreferenceManager
 import java.io.File
@@ -8,20 +9,20 @@ import java.io.FileOutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.util.TimeZone
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * KailLog —— Xposed 模块统一日志工具。
  *
- * 设计目标：日志「详细但不杂乱」，方便在被 hook 的宿主进程里快速定位问题。
- *
- * 每条日志都会带上：时间、级别、进程名、线程名、调用位置(文件:行号#方法)、标签、正文。
+ * 设计目标：诊断日志不能阻塞或耗尽被 hook 的宿主进程，尤其是 system_server。
  *
  * 写入策略：
- *   - 低频日志 + W/E：输出到 Logcat/XposedBridge，并在开启「日志」时落盘到公共目录。
- *   - 高频/V 级别日志：仅在「详细调试」开启时输出，并限流「少量保存」，
- *     被丢弃的条数会在下次输出时以 (+N suppressed) 标注。
+ *   - system_server 永不写公共存储，所有级别均按标签限流，且不抓取调用栈。
+ *   - 其他进程仅在显式开启时异步落盘，待写队列有固定上限。
+ *   - 高频/V 级别日志仅在「详细调试」开启时输出，被丢弃的条数会在下次输出时标注。
  *
  * 注意：不能在非标准线程（native hook 线程）中使用 SimpleDateFormat，避免 ICU 崩溃。
  */
@@ -29,17 +30,44 @@ object KailLog {
     private const val TAG_PREFIX = "KailLog/"
     private const val HIGH_FREQ_FILE_INTERVAL_MS = 1000L
     private const val MAX_THROTTLE_KEYS = 512
+    private const val MAX_PENDING_FILE_LOGS = 128
     private const val PUBLIC_LOG_DIR = "/sdcard/Documents/KailLocation/logs"
 
-    @Volatile var fileLogEnabled = true
-    @Volatile var detailedLogEnabled = true
+    @Volatile
+    var fileLogEnabled = false
+        set(value) {
+            field = value
+            if (value) fileWriteAvailable = true
+        }
 
-    private val logExecutor = Executors.newSingleThreadExecutor()
+    @Volatile var detailedLogEnabled = false
+
+    // Never allow diagnostic logging to retain an unbounded number of messages.
+    private val logExecutor = ThreadPoolExecutor(
+        1,
+        1,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(MAX_PENDING_FILE_LOGS),
+        { runnable -> Thread(runnable, "KailLogWriter").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardPolicy()
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
     private val highFreqLastWriteMs = ConcurrentHashMap<String, Long>()
     private val highFreqSuppressed = ConcurrentHashMap<String, Int>()
     private val callerCache = ConcurrentHashMap<String, String>()
 
+    @Volatile private var fileWriteAvailable = true
     @Volatile private var cachedProcessName: String? = null
+    @Volatile private var cachedIsSystemServer: Boolean? = null
+
+    private val xposedLogMethod by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        kotlin.runCatching {
+            Class.forName("de.robv.android.xposed.XposedBridge")
+                .getDeclaredMethod("log", String::class.java)
+        }.getOrNull()
+    }
 
     /**
      * 输出日志。
@@ -51,48 +79,54 @@ object KailLog {
      * @param level 日志级别：'v', 'd', 'i', 'w', 'e'。
      */
     fun log(context: Context?, tag: String, message: String, isHighFrequency: Boolean = false, level: Char = 'd') {
-        val resolvedContext = context ?: resolveContext()
-
-        // 安全读取偏好设置
-        val logEnabled = kotlin.runCatching {
-            if (resolvedContext != null && resolvedContext.packageName != "android") {
-                PreferenceManager.getDefaultSharedPreferences(resolvedContext)
+        val systemServer = isSystemServerProcess()
+        val contextLogEnabled = kotlin.runCatching {
+            if (context != null && context.packageName != "android") {
+                PreferenceManager.getDefaultSharedPreferences(context)
                     .getBoolean("setting_log_enabled", false)
             } else {
-                true // 系统进程或拿不到 Context 时默认开启
+                false
             }
-        }.getOrDefault(true)
+        }.getOrDefault(false)
 
         val normalizedLevel = level.lowercaseChar()
         val isWarningOrError = normalizedLevel == 'w' || normalizedLevel == 'e'
         val verboseLike = isHighFrequency || normalizedLevel == 'v'
-
-        // 开关：W/E 始终输出；其余受总开关与详细开关控制。
-        if (!isWarningOrError) {
-            if (!logEnabled) return
-            if (verboseLike && !detailedLogEnabled) return
+        val regularLogEnabled = if (systemServer) {
+            detailedLogEnabled
+        } else {
+            detailedLogEnabled || fileLogEnabled || contextLogEnabled
         }
 
-        val caller = getCallerInfo()
+        // W/E may still reach Logcat, but ordinary and verbose logs are opt-in.
+        if (!isWarningOrError && !regularLogEnabled) return
+        if (verboseLike && !isWarningOrError && !detailedLogEnabled) return
+
+        // system_server is a latency-critical process. Cap every tag regardless
+        // of the caller's frequency annotation so a mislabeled hook cannot flood it.
+        val throttleKey = when {
+            systemServer -> "system:$normalizedLevel:$tag"
+            verboseLike -> "verbose:$normalizedLevel:$tag"
+            else -> null
+        }
 
         var suffix = ""
-        if (verboseLike && !isWarningOrError) {
-            val dropped = highFreqGate("$tag@$caller")
+        if (throttleKey != null) {
+            val dropped = highFreqGate(throttleKey)
             if (dropped < 0) return
             if (dropped > 0) suffix = " (+$dropped suppressed)"
         }
 
+        // Capturing Thread.stackTrace allocates heavily and previously blocked
+        // location locks during GC. Never do it inside system_server.
+        val caller = if (detailedLogEnabled && !systemServer) getCallerInfo() else ""
         val levelChar = normalizedLevel.uppercaseChar()
         val thread = Thread.currentThread().name
         val logcatTag = "$TAG_PREFIX$tag"
-        val logcatMessage = "[$thread] $caller | $message$suffix"
+        val callerPrefix = if (caller.isEmpty()) "" else "$caller | "
+        val logcatMessage = "[$thread] $callerPrefix$message$suffix"
 
-        // 尝试输出到 XposedBridge
-        kotlin.runCatching {
-            val bridgeClass = Class.forName("de.robv.android.xposed.XposedBridge")
-            val logMethod = bridgeClass.getDeclaredMethod("log", String::class.java)
-            logMethod.invoke(null, "$logcatTag: $logcatMessage")
-        }
+        kotlin.runCatching { xposedLogMethod?.invoke(null, "$logcatTag: $logcatMessage") }
 
         when (normalizedLevel) {
             'v' -> Log.v(logcatTag, logcatMessage)
@@ -102,8 +136,8 @@ object KailLog {
             else -> Log.d(logcatTag, logcatMessage)
         }
 
-        // 仅低频日志（含 W/E）才落盘，避免高频日志撑爆公共目录。
-        if (!verboseLike && fileLogEnabled) {
+        // Injected system processes must never touch shared storage or invoke su.
+        if (!systemServer && !verboseLike && fileLogEnabled && fileWriteAvailable) {
             val fileMessage = "$levelChar [${processName()}/$thread] $tag $caller | $message$suffix"
             saveLogToPublicFile(fileMessage)
         }
@@ -116,28 +150,25 @@ object KailLog {
     fun e(context: Context?, tag: String, message: String, isHighFrequency: Boolean = false) = log(context, tag, message, isHighFrequency, 'e')
 
     fun e(context: Context?, tag: String, message: String, tr: Throwable, isHighFrequency: Boolean = false) {
-        log(context, tag, "$message\n${stackTraceString(tr)}", isHighFrequency, 'e')
+        log(context, tag, throwableMessage(message, tr), isHighFrequency, 'e')
     }
 
     fun w(context: Context?, tag: String, message: String, tr: Throwable, isHighFrequency: Boolean = false) {
-        log(context, tag, "$message\n${stackTraceString(tr)}", isHighFrequency, 'w')
+        log(context, tag, throwableMessage(message, tr), isHighFrequency, 'w')
+    }
+
+    private fun throwableMessage(message: String, tr: Throwable): String {
+        return if (isSystemServerProcess() || !detailedLogEnabled) {
+            "$message (${tr.javaClass.simpleName}: ${tr.message})"
+        } else {
+            "$message\n${stackTraceString(tr)}"
+        }
     }
 
     private fun stackTraceString(tr: Throwable): String {
         val sw = StringWriter()
         PrintWriter(sw).use { tr.printStackTrace(it) }
         return sw.toString().trimEnd()
-    }
-
-    /**
-     * 在 Xposed 环境下尝试获取 Application Context
-     */
-    private fun resolveContext(): Context? {
-        return kotlin.runCatching {
-            val at = Class.forName("android.app.ActivityThread")
-            val m = at.getDeclaredMethod("currentApplication")
-            m.invoke(null) as? Context
-        }.getOrNull()
     }
 
     /** 进程名（被 hook 的宿主进程名），用于区分日志来源。 */
@@ -152,6 +183,11 @@ object KailLog {
             }.getOrNull()
             ?: "?"
         return name.also { cachedProcessName = it }
+    }
+
+    private fun isSystemServerProcess(): Boolean {
+        cachedIsSystemServer?.let { return it }
+        return (processName() == "system_server").also { cachedIsSystemServer = it }
     }
 
     /**
@@ -178,7 +214,7 @@ object KailLog {
      * @return -1 表示被限流丢弃；>=0 表示放行，值为被丢弃的条数。
      */
     private fun highFreqGate(key: String): Int {
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (highFreqLastWriteMs.size > MAX_THROTTLE_KEYS) {
             highFreqLastWriteMs.clear()
             highFreqSuppressed.clear()
@@ -212,26 +248,10 @@ object KailLog {
                     fos.write(logEntry.toByteArray())
                 }
             } catch (e: Exception) {
-                // 如果常规写入失败（常见于权限问题），尝试使用 su 兜底
-                suAppend("$PUBLIC_LOG_DIR/$fileName", logEntry)
+                // A logging failure must never trigger process creation or retry storms.
+                fileWriteAvailable = false
+                Log.w("${TAG_PREFIX}File", "File logging disabled: ${e.javaClass.simpleName}: ${e.message}")
             }
-        }
-    }
-
-    /**
-     * 最后的兜底方案：尝试通过 su 命令写入日志
-     */
-    private fun suAppend(path: String, payload: String) {
-        kotlin.runCatching {
-            val file = File(path)
-            val parent = file.parentFile?.absolutePath ?: "/sdcard"
-            val escaped = payload
-                .replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("$", "\\$")
-                .replace("`", "\\`")
-            val cmd = "mkdir -p \"$parent\" && printf \"%s\" \"$escaped\" >> \"$path\""
-            Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor()
         }
     }
 

@@ -15,10 +15,16 @@ abstract class BaseLocationHook: BaseDivineService() {
     private val injecting = ThreadLocal<Boolean>()
 
     fun injectLocation(originLocation: Location, realLocation: Boolean = true): Location {
-        KailLog.e(null, "Kail_Xposed", "=== injectLocation ENTER: FakeLoc.lat=${FakeLoc.latitude}, FakeLoc.lon=${FakeLoc.longitude}")
-        KailLog.e(null, "Kail_Xposed", "=== injectLocation origin: ${originLocation.latitude},${originLocation.longitude} provider=${originLocation.provider}")
+        if (FakeLoc.enableDebugLog) {
+            KailLog.v(
+                null,
+                "Kail_Xposed",
+                "injectLocation: origin=${originLocation.latitude},${originLocation.longitude} provider=${originLocation.provider} " +
+                    "target=${FakeLoc.latitude},${FakeLoc.longitude}",
+                isHighFrequency = true
+            )
+        }
         if (injecting.get() == true) {
-            KailLog.e(null, "Kail_Xposed", "=== injectLocation EXIT: reentrant")
             return originLocation
         }
         injecting.set(true)
@@ -37,19 +43,16 @@ abstract class BaseLocationHook: BaseDivineService() {
         }
 
         if (!FakeLoc.enable) {
-            KailLog.e(null, "Kail_Xposed", "=== injectLocation EXIT: enable=false")
             return originLocation
         }
 
         originLocation.extras?.let {
             if (it.getBoolean("kail_faked", false)) {
-                KailLog.e(null, "Kail_Xposed", "=== injectLocation EXIT: already faked")
                 return originLocation
             }
         }
 
         if (originLocation.latitude + originLocation.longitude == FakeLoc.latitude + FakeLoc.longitude) {
-            KailLog.e(null, "Kail_Xposed", "=== injectLocation EXIT: already processed")
             return originLocation
         }
 
@@ -74,7 +77,14 @@ abstract class BaseLocationHook: BaseDivineService() {
         location.latitude = jitterLat.first
         location.longitude = jitterLat.second
         location.altitude = FakeLoc.altitude
-        KailLog.i(null, "DEBUG", "=== injectLocation after jitter: lat=${location.latitude}, lon=${location.longitude}")
+        if (FakeLoc.enableDebugLog) {
+            KailLog.v(
+                null,
+                "Kail_Xposed",
+                "injectLocation result=${location.latitude},${location.longitude}",
+                isHighFrequency = true
+            )
+        }
         val speedAmp = Random.nextDouble(-FakeLoc.speedAmplitude, FakeLoc.speedAmplitude)
         location.speed = (originLocation.speed + speedAmp).toFloat()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && originLocation.hasSpeedAccuracy()) {
@@ -151,11 +161,11 @@ abstract class BaseLocationHook: BaseDivineService() {
         kotlin.runCatching {
             XposedHelpers.callMethod(location, "makeComplete")
         }.onFailure {
-            KailLog.e(null, "Kail_Xposed", "makeComplete failed: ${it.message}")
+            KailLog.e(null, "Kail_Xposed", "makeComplete failed: ${it.message}", isHighFrequency = true)
         }
 
         if (FakeLoc.enableDebugLog) {
-            KailLog.d(null, "Kail_Xposed", "injectLocation success! $location")
+            KailLog.v(null, "Kail_Xposed", "injectLocation success: $location", isHighFrequency = true)
         }
 
         return location
